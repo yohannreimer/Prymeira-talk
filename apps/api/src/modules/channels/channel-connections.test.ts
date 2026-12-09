@@ -273,11 +273,48 @@ describe('physical channel lifecycle', () => {
       const pending = service.startQr({ workspaceId: 'ws', channelId: ch, connectionId: wahaId }).then((result: unknown) => result, (error: unknown) => error);
       await vi.runAllTimersAsync();
       expect(await pending).toMatchObject({ code: 'WAHA_QR_PENDING', statusCode: 503 });
-      expect(f.client.getQr).toHaveBeenCalledTimes(3);
+      expect(f.client.getQr.mock.calls.length).toBeGreaterThan(3);
+      expect(f.client.getQr.mock.calls.length).toBeLessThanOrEqual(16);
       expect(f.records.find((r) => r.id === wahaId).lifecycleGeneration % 2).toBe(0);
       expect(f.client.startSession).toHaveBeenCalledTimes(1);
       expect(f.records.find((r) => r.id === wahaId)).toMatchObject({ status: 'connecting', eligible: false, health: 'unknown' });
       expect(f.evolution.client.logoutInstance).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it('returns the QR on the same click when a failed WAHA session takes seconds to start', async () => {
+    const f = fixture();
+    const session = { name: 'talk-waha', engine: { engine: 'GOWS' }, config: { metadata: { workspaceId: 'ws', channelId: ch } } };
+    f.client.getSession.mockResolvedValueOnce({ ...session, status: 'FAILED' }).mockResolvedValue({ ...session, status: 'STARTING' });
+    f.client.getQr.mockRejectedValue(new WahaClientError(422));
+    const service = (await load()).createChannelConnectionsService(f.prisma, { waha: { enabled: true, client: f.client }, evolution: f.evolution });
+    vi.useFakeTimers();
+    try {
+      const pending = service.startQr({ workspaceId: 'ws', channelId: ch, connectionId: wahaId }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(6_000);
+      f.client.getSession.mockResolvedValue({ ...session, status: 'SCAN_QR_CODE' });
+      f.client.getQr.mockResolvedValue('fresh-wa-qr');
+      await vi.runAllTimersAsync();
+      expect(await pending).toMatchObject({ provider: 'waha', connectionId: wahaId, qrCode: 'fresh-wa-qr' });
+      expect(f.client.stopSession).toHaveBeenCalledExactlyOnceWith({ session: 'talk-waha' });
+      expect(f.client.startSession).toHaveBeenCalledExactlyOnceWith({ session: 'talk-waha' });
+      expect(f.evolution.client.logoutInstance).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it('rechecks ownership and stops retrying when WAHA links while generating a QR', async () => {
+    const f = fixture();
+    const session = { name: 'talk-waha', engine: { engine: 'GOWS' }, config: { metadata: { workspaceId: 'ws', channelId: ch } } };
+    f.client.getSession.mockResolvedValueOnce({ ...session, status: 'STARTING' }).mockResolvedValue({ ...session, status: 'WORKING' });
+    f.client.getQr.mockRejectedValue(new WahaClientError(422));
+    const service = (await load()).createChannelConnectionsService(f.prisma, { waha: { enabled: true, client: f.client }, evolution: f.evolution });
+    vi.useFakeTimers();
+    try {
+      const pending = service.startQr({ workspaceId: 'ws', channelId: ch, connectionId: wahaId }).catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      expect(await pending).toMatchObject({ code: 'WAHA_ALREADY_LINKED' });
+      expect(f.client.getQr).toHaveBeenCalledTimes(1);
+      expect(f.client.stopSession).not.toHaveBeenCalled();
+      expect(f.client.startSession).not.toHaveBeenCalled();
+      expect(f.records.find((r) => r.id === wahaId).lifecycleGeneration % 2).toBe(0);
     } finally { vi.useRealTimers(); }
   });
   it('provisions a missing session with same-channel metadata and retries a not-yet-ready QR', async () => {
