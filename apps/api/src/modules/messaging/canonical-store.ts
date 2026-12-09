@@ -39,6 +39,16 @@ export const REPLAYABLE_HOLDS = ['legacy_identity_requires_adoption', 'target_mi
 type Tx = Prisma.TransactionClient;
 type Scope = { workspaceId: string; channelId: string };
 type MessageEvent = Extract<NormalizedMessagingEvent, { kind: 'message' }>;
+
+function wahaLiveMessageFact(payload: unknown) {
+  const { context, providerEventId, pushName, ctwa, ...fact } = record(payload);
+  const media = record(fact.media);
+  if (media.hasMedia !== true) return fact;
+  // Availability and URLs change as WAHA downloads the same native attachment.
+  const { url, state, errorCode, ...descriptor } = media;
+  const { mediaUrl, ...content } = record(fact.content);
+  return { ...fact, media: descriptor, content };
+}
 /** One event per transaction. Every canonical writer acquires the workspace lock FIRST.
  * This deliberately serializes Contact creation across channels and late identity merges.
  * Call first inside a READ COMMITTED transaction; stronger snapshot isolation is rejected.
@@ -433,6 +443,10 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
     // Quote/reaction are presentation added later; a redelivery normalized before they existed is still the same fact.
     const wahaHistoryReceipt = c.provider === 'waha' && event.kind === 'message' && !event.providerEventId
       && ['history', 'recovered_live'].includes(c.mode);
+    const historyAnchor = wahaHistoryReceipt ? sameReceipts.reduce<CanonicalObservation | undefined>((anchor, row) =>
+      row.identityId && row.aliasId && (!anchor || row.receivedAt < anchor.receivedAt) ? row : anchor, undefined) : undefined;
+    const sameHistoryTimestamp = (a: unknown, b: unknown) => typeof a === 'number' && typeof b === 'number'
+      && Number.isSafeInteger(a) && Number.isSafeInteger(b) && a % 1000 === 0 && b % 1000 === 0 && Math.abs(a - b) <= 2000;
     const envelope = (value: unknown) => {
       const { context: ignored, ctwa: auxiliaryCtwa, ...data } = record(value);
       // A contact's current display name can change between historical reads,
@@ -444,6 +458,13 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
     const sameEnvelope = (left: unknown, right: unknown) => {
       const a = envelope(left), b = envelope(right);
       if (!wahaHistoryReceipt) return equal(a, b);
+      const aOrder = record(a.order), bOrder = record(b.order), anchorOrder = record(record(historyAnchor?.payload).order);
+      // GOWS history can return the exact same message a second or two earlier or later.
+      // Compare against the original receipt as well to prevent accumulating drift across retries.
+      if (sameHistoryTimestamp(aOrder.timestampMs, bOrder.timestampMs)
+        && sameHistoryTimestamp(anchorOrder.timestampMs, bOrder.timestampMs)) {
+        b.order = { ...bOrder, timestampMs: aOrder.timestampMs };
+      }
       const ac = record(a.content), bc = record(b.content), al = record(ac.location), bl = record(bc.location);
       if (!Object.keys(al).length || !Object.keys(bl).length) return equal(a, b);
       const location = { ...bl };
@@ -498,7 +519,7 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
     const result: CanonicalStoreResult = { outcome: 'held', observationId: '', messageId: null, conversationId: null, chatId: null, identityId: null,
       allowOperationalEffects: false, reconciliationReasons: [], changes: [] };
     if ((mappingRefresh || presentationRefresh) && !replay && event.kind === 'message') {
-      const anchor = sameReceipts.find(r => r.identityId !== null) ?? previous!;
+      const anchor = historyAnchor ?? sameReceipts.find(r => r.identityId !== null) ?? previous!;
       const proofs = [...sameReceipts.flatMap(r => (r.payload as unknown as MessageEvent).addressMappings), ...event.addressMappings];
       // Validate the UNION: replacing a phone proof with a contradictory one must
       // keep the address family in review, rather than erasing the earlier proof.
@@ -510,8 +531,11 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
       // The fresh source proved the same fact. Preserve the exact saved location
       // on replay so roundtrip noise cannot become a presentation revision.
       const anchoredLocation = record(record(anchor.payload).content).location;
-      const replayEvent = presentationRefresh && anchoredLocation && event.content.location
-        ? { ...event, content: { ...event.content, location: anchoredLocation as MessageEvent['content']['location'] } } : event;
+      const anchoredOrder = record(anchor.payload).order;
+      const replayEvent = presentationRefresh ? { ...event,
+        ...(anchoredLocation && event.content.location ? { content: { ...event.content, location: anchoredLocation as MessageEvent['content']['location'] } } : {}),
+        ...(anchoredOrder ? { order: anchoredOrder as MessageEvent['order'] } : {})
+      } : event;
       const repaired = await persistObservationInTransaction(tx, replayEvent, options, { observation: anchor, staleFact: false, known: true });
       if (repaired.outcome === 'held' || !repaired.identityId) return repaired;
       for (const old of sameReceipts.filter(r => r.reason === 'receipt_key_conflict' || (preservedTemplateMessageId !== null && r.reason === 'revision_reconciliation_required'))) {
@@ -530,6 +554,9 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
       return repaired;
     }
     if (previous && !replay) {
+      if (wahaHistoryReceipt && previous.identityId && previous.reason === 'content_reconciliation_required') {
+        return persistObservationInTransaction(tx, event, options, { observation: previous, staleFact: false, known: true });
+      }
       result.observationId = previous.id;
       if (previous.identityId) {
         const identity = await tx.canonicalMessageIdentity.findUniqueOrThrow({ where: { id: previous.identityId } });
@@ -588,6 +615,7 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
       return hold(classification.reason);
     }
     let identity: CanonicalMessageIdentity | undefined = classification.kind === 'known' ? classification.identity : matches[0];
+    let preservedLiveObservationId: string | undefined;
     let adoptionAliases: CanonicalNativeAlias[] = [];
     if (alias.identityId && alias.identityId !== identity?.id) return hold('native_alias_identity_conflict');
     if (!identity) {
@@ -654,19 +682,23 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
       const structuredConflict = local && mergeStructuredContent(metadata, event.content, equal).conflict;
       const textConflict = stored.type === 'text' && !event.content.contactCards && !event.content.location
         && stored.body !== null && event.content.body !== null && stored.body !== event.content.body;
-      if (local && !templateEcho && (structuredConflict || captionConflict || stored.type !== event.content.type || textConflict)) {
+      const localConflict = local && !templateEcho && (structuredConflict || captionConflict || stored.type !== event.content.type || textConflict);
+      const enrichment = !local && !metadata.deletedAt && (!metadata.editedAt || identity.currentRevision !== null) && revisionMatches && stored.type === event.content.type
+        ? enrichPresentation(stored, event, equal) : null;
+      if (wahaHistoryReceipt && revisionMatches && stored.type === event.content.type && !metadata.deletedAt
+        && (localConflict || enrichment?.conflict || replay?.observation.reason === 'content_reconciliation_required')) {
+        const accepted = await tx.canonicalObservation.findMany({ where: { ...scope, identityId: identity.id, provider: 'waha',
+          connectionId: c.connectionId, sessionName: c.sessionName, kind: 'message', mode: 'live', state: 'resolved' },
+          orderBy: { receivedAt: 'asc' }, take: 20, select: { id: true, payload: true } });
+        const incoming = wahaLiveMessageFact(event);
+        preservedLiveObservationId = accepted.find(item => equal(wahaLiveMessageFact(item.payload), incoming))?.id;
+      }
+      if (!preservedLiveObservationId && (localConflict || enrichment?.conflict)) {
         result.outcome = 'held'; result.reconciliationReasons.push('content_reconciliation_required');
         await tx.canonicalMessageIdentity.update({ where: { id: identity.id }, data: { contentState: 'pending_reconciliation' } });
-      }
-      if (!local && !metadata.deletedAt && (!metadata.editedAt || identity.currentRevision !== null) && revisionMatches && stored.type === event.content.type) {
-        const { data, conflict } = enrichPresentation(stored, event, equal);
-        if (conflict) {
-          result.outcome = 'held'; result.reconciliationReasons.push('content_reconciliation_required');
-          await tx.canonicalMessageIdentity.update({ where: { id: identity.id }, data: { contentState: 'pending_reconciliation' } });
-        } else if (Object.keys(data).length) {
-          await tx.message.update({ where: { id: stored.id }, data });
-          result.outcome = 'enriched'; result.changes.push('missing_fields_enriched');
-        }
+      } else if (enrichment && !enrichment.conflict && Object.keys(enrichment.data).length) {
+        await tx.message.update({ where: { id: stored.id }, data: enrichment.data });
+        result.outcome = 'enriched'; result.changes.push('missing_fields_enriched');
       }
       if (local && !revisionMatches) {
         result.outcome = 'held'; result.reconciliationReasons.push('revision_reconciliation_required');
@@ -691,6 +723,14 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
     await tx.canonicalNativeAlias.update({ where: { id: alias.id }, data: { identityId: identity.id, state: 'resolved' } });
     await tx.canonicalObservation.update({ where: { id: observation.id }, data: { identityId: identity.id, state: result.outcome === 'held' ? 'held' : 'resolved', reason: result.reconciliationReasons[0] ?? null } });
     await recoverForMessage(tx, event, result);
+    if (preservedLiveObservationId && result.outcome !== 'held') {
+      await tx.canonicalObservation.update({ where: { id: observation.id }, data: {
+        resolutionEvidence: json({ kind: 'verified_waha_live_message', observationId: preservedLiveObservationId })
+      } });
+      if (identity.contentState === 'pending_reconciliation' && !await unfinishedContent(tx, identity)) {
+        await tx.canonicalMessageIdentity.update({ where: { id: identity.id }, data: { contentState: 'ready' } });
+      }
+    }
     return result;
   }
   async function reprocessHeldMessageObservationInTransaction(tx: Tx, input: Scope & { observationId: string }): Promise<CanonicalStoreResult> {

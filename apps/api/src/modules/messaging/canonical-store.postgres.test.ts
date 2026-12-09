@@ -268,12 +268,56 @@ describe.skipIf(!url)('canonical transactional store on PostgreSQL', () => {
     const changed = { ...incoming, content: { ...incoming.content, body: 'actually changed' } };
     expect(await persist(changed, 'renamed-history')).toMatchObject({ outcome: 'held', reconciliationReasons: ['receipt_key_conflict'] });
   });
+  it.each(['history', 'recovered_live'] as const)('preserves the original timestamp when WAHA repeats a %s receipt a few seconds off', async mode => {
+    const c = { ...await context(undefined, undefined, 'waha'), mode };
+    const event = msg(c);
+    const first = await persist(event, 'history-timestamp');
+    const original = await db.canonicalObservation.findUniqueOrThrow({ where: { id: first.observationId } });
+    const shifted = { ...event, pushName: 'Changed', order: { ...event.order, timestampMs: event.order.timestampMs! - 2000 } };
+    const { id, ...copy } = original;
+    await db.canonicalObservation.create({ data: { ...copy, receiptTuple: copy.receiptTuple as Prisma.InputJsonValue,
+      sourceOrder: shifted.order, currentRevision: Prisma.DbNull, resolutionEvidence: Prisma.DbNull,
+      payload: JSON.parse(JSON.stringify(shifted)), aliasId: null, identityId: null, state: 'held', reason: 'receipt_key_conflict' } });
+    await db.canonicalObservation.update({ where: { id }, data: { state: 'held', reason: 'receipt_key_conflict' } });
+    await db.canonicalMessageIdentity.update({ where: { id: first.identityId! }, data: { contentState: 'pending_reconciliation' } });
+
+    expect(await persist(shifted, 'history-timestamp')).toMatchObject({ outcome: 'duplicate', messageId: first.messageId, allowOperationalEffects: false });
+    expect(await db.canonicalObservation.count({ where: { workspaceId: c.workspaceId, state: 'held' } })).toBe(0);
+    expect((await db.canonicalObservation.findUniqueOrThrow({ where: { id } })).payload).toEqual(original.payload);
+    expect(await db.message.findUniqueOrThrow({ where: { id: first.messageId! } })).toMatchObject({ createdAt: new Date(event.order.timestampMs!) });
+
+    const changed = { ...shifted, order: { ...shifted.order, timestampMs: event.order.timestampMs! - 3000 } };
+    expect(await persist(changed, 'history-timestamp')).toMatchObject({ outcome: 'held', reconciliationReasons: ['receipt_key_conflict'] });
+  });
   it('keeps live receipt conflict handling unchanged when a push name changes', async () => {
     const c = await context(undefined, undefined, 'waha');
     const event = msg(c); await persist(event, 'live-name');
     expect(await persist({ ...event, pushName: 'Changed' }, 'live-name')).toMatchObject({
       outcome: 'held', reconciliationReasons: ['receipt_key_conflict'], allowOperationalEffects: false
     });
+  });
+  it('resolves an exact WAHA history replay without overwriting prepared audio', async () => {
+    const c = await context(undefined, undefined, 'waha');
+    const live: MessageEvent = { ...msg(c), providerEventId: 'waha-live-audio',
+      content: { type: 'audio', body: 'Áudio recebido', preview: 'Áudio recebido', mediaUrl: 'https://waha.example/audio.ogg' },
+      media: { kind: 'audio', hasMedia: true, url: 'https://waha.example/audio.ogg', state: 'available' },
+      attachment: { mimeType: 'audio/ogg; codecs=opus', durationSeconds: 10 } };
+    const first = await persist(live);
+    const prepared = { attachment: { mimeType: 'audio/ogg', durationSeconds: 10.56 }, transcription: { status: 'completed' } };
+    await db.message.update({ where: { id: first.messageId! }, data: { metadata: prepared, body: 'Transcribed audio', mediaUrl: 'https://talk.example/prepared.ogg' } });
+    const history: MessageEvent = { ...live, context: { ...c, mode: 'recovered_live' }, providerEventId: null,
+      media: { kind: 'audio', hasMedia: true, url: null, state: 'pending' }, content: { ...live.content, mediaUrl: null } };
+    const duplicate = await persist(history, 'audio-history');
+    expect(duplicate).toMatchObject({ outcome: 'duplicate', messageId: first.messageId, allowOperationalEffects: false });
+    await db.canonicalObservation.update({ where: { id: duplicate.observationId }, data: { state: 'held', reason: 'content_reconciliation_required' } });
+    await db.canonicalMessageIdentity.update({ where: { id: first.identityId! }, data: { contentState: 'pending_reconciliation' } });
+
+    expect(await persist(history, 'audio-history')).toMatchObject({ outcome: 'duplicate', messageId: first.messageId, allowOperationalEffects: false });
+    expect(await db.canonicalMessageIdentity.findUniqueOrThrow({ where: { id: first.identityId! } })).toMatchObject({ contentState: 'ready' });
+    expect(await db.message.findUniqueOrThrow({ where: { id: first.messageId! } })).toMatchObject({ metadata: prepared, body: 'Transcribed audio', mediaUrl: 'https://talk.example/prepared.ogg' });
+
+    const changed = { ...history, attachment: { ...history.attachment, durationSeconds: 25 } };
+    expect(await persist(changed, 'other-snapshot')).toMatchObject({ outcome: 'held', reconciliationReasons: ['content_reconciliation_required'] });
   });
   it('tolerates one floating-point roundtrip unit in WAHA history coordinates but holds real movement', async () => {
     const c = { ...await context(undefined, undefined, 'waha'), mode: 'history' as const };
