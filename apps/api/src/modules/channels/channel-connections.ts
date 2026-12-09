@@ -447,39 +447,47 @@ export function createChannelConnectionsService(prisma: ConnectionPrisma, option
         if (!revoked) throw superseded();
         const target = { session: connection.sessionName };
         let restarted = false;
-        if (session.status === 'FAILED') {
-          await client.stopSession(target);
-          await client.startSession(target);
-          restarted = true;
-        } else if (session.status === 'STOPPED') {
-          await client.startSession(target);
-        }
-        const deadline = Date.now() + WAHA_QR_WAIT_MS;
+        let started = false;
+        let stillStarting = session.status === 'STARTING' && !wahaEngineReady(session);
+        let deadline = Date.now() + WAHA_QR_WAIT_MS;
         while (true) {
-          // A WAHA QR can rotate every 20 seconds. Measure from the successful
-          // read, so the time spent waiting for the engine does not age it.
-          const issuedAt = new Date();
-          let qrCode: string;
-          try {
-            qrCode = await client.getQr(target);
-          } catch (error) {
-            if (!(error instanceof WahaClientError && error.statusCode === 422)) throw error;
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) throw new ConnectionServiceError('WAHA_QR_PENDING', 'A sessão WAHA ainda está iniciando. Aguarde a atualização do QR Code.', 503);
-            await new Promise((resolve) => setTimeout(resolve, Math.min(WAHA_QR_POLL_MS, remaining)));
+          // An already-starting session gets the full wait before one restart.
+          // Stop/start preserves the WhatsApp link and is never used on WORKING.
+          const needsRestart = session.status === 'FAILED' || (stillStarting && Date.now() >= deadline);
+          if (needsRestart) {
+            if (restarted) throw new ConnectionServiceError('WAHA_SESSION_FAILED', 'A sessão WAHA falhou ao iniciar. Gere o QR novamente para tentar de novo.', 503);
+            await client.stopSession(target);
+            restarted = true;
+          }
+          if (needsRestart || (!started && session.status === 'STOPPED')) {
+            await client.startSession(target);
+            started = true;
+            stillStarting = false;
+            deadline = Date.now() + WAHA_QR_WAIT_MS;
             session = await client.getSession(target);
             assertWahaCanPair(session, connection);
-            if (session.status === 'FAILED') {
-              if (restarted) throw new ConnectionServiceError('WAHA_SESSION_FAILED', 'A sessão WAHA falhou ao iniciar. Gere o QR novamente para tentar de novo.', 503);
-              await client.stopSession(target);
-              await client.startSession(target);
-              restarted = true;
-            }
             continue;
           }
-          const expiresAt = new Date(issuedAt.getTime() + 20_000).toISOString();
-          if (!await commitLifecycle(operation, async () => {})) throw superseded();
-          return { mode: 'real', channel: await describe(await getChannel(input)), connectionId: connection.id, provider: 'waha', qrCode, qr: { payload: qrCode, expiresAt, issuedAt: issuedAt.toISOString() } };
+          // The QR endpoint can hang while the engine is STARTING.
+          if (session.status === 'SCAN_QR_CODE') {
+            const issuedAt = new Date();
+            const qrCode = await client.getQr(target).catch((error: unknown) => {
+              // It can rotate or be consumed between the status read and the QR read.
+              if (error instanceof WahaClientError && error.statusCode === 422) return null;
+              throw error;
+            });
+            if (qrCode) {
+              const expiresAt = new Date(issuedAt.getTime() + 20_000).toISOString();
+              if (!await commitLifecycle(operation, async () => {})) throw superseded();
+              return { mode: 'real', channel: await describe(await getChannel(input)), connectionId: connection.id, provider: 'waha', qrCode, qr: { payload: qrCode, expiresAt, issuedAt: issuedAt.toISOString() } };
+            }
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new ConnectionServiceError('WAHA_QR_PENDING', 'A sessão WAHA ainda está iniciando. Aguarde a atualização do QR Code.', 503);
+          await new Promise((resolve) => setTimeout(resolve, Math.min(WAHA_QR_POLL_MS, remaining)));
+          session = await client.getSession(target);
+          assertWahaCanPair(session, connection);
+          stillStarting = stillStarting && session.status === 'STARTING' && !wahaEngineReady(session);
         }
       } finally { await commitLifecycle(operation, async () => {}); }
     },

@@ -138,7 +138,7 @@ describe.skipIf(!databaseUrl)('physical connections on PostgreSQL', () => {
     if (action === 'logout') await service.disconnect({ ...scope, connectionId: secondary.id });
     else if (action === 'disable') await service.setRedundancy({ ...scope, enabled: false });
     else if (action === 'fresh-qr') {
-      provider.getSession.mockImplementation(async ({ session }: { session: string }) => ({ name: session, status: 'STOPPED', engine: {}, config: { metadata: scope } }));
+      provider.getSession.mockImplementation(async ({ session }: { session: string }) => ({ name: session, status: 'SCAN_QR_CODE', engine: { engine: 'WPP' }, config: { metadata: scope } }));
       await service.startQr({ ...scope, connectionId: secondary.id });
     } else if (action === 'primary-logout') await legacy.disconnectChannel(scope);
     else if (action === 'primary-qr') await legacy.startQrSession(scope);
@@ -178,7 +178,7 @@ describe.skipIf(!databaseUrl)('physical connections on PostgreSQL', () => {
     const legacy = createChannelsService(prisma as unknown as PrismaLike, { evolution: primaryProvider });
     const created = await legacy.createChannel({ workspaceId, displayName: 'Independent QR QA' });
     const scope = { workspaceId, channelId: created.id };
-    const provider: any = { ...remote, getSession: vi.fn(async ({ session }) => ({ name: session, status: 'STOPPED', engine: {}, config: { metadata: scope } })) };
+    const provider: any = { ...remote, getSession: vi.fn(async ({ session }) => ({ name: session, status: 'SCAN_QR_CODE', engine: { engine: 'WPP' }, config: { metadata: scope } })) };
     const service = createChannelConnectionsService(prisma, { evolution: primaryProvider, waha: { enabled: true, client: provider } });
     const enabled = await service.setRedundancy({ ...scope, enabled: true });
     const secondary = enabled.channel.connections!.find((r) => r.provider === 'waha')!;
@@ -207,7 +207,7 @@ describe.skipIf(!databaseUrl)('physical connections on PostgreSQL', () => {
     const paused = new Promise<void>((resolve) => { entered = resolve; });
     const remoteStep = action === 'logout' ? provider.logoutSession : action === 'disable' ? provider.stopSession : action === 'fresh-qr' ? provider.getQr : action === 'primary-logout' ? primaryProvider.client.logoutInstance : primaryProvider.client.createInstance;
     remoteStep.mockImplementationOnce(() => { entered(); return new Promise((resolve) => { release = resolve; }); });
-    if (action === 'fresh-qr') provider.getSession.mockImplementation(async ({ session }: { session: string }) => ({ name: session, status: 'STOPPED', engine: {}, config: { metadata: scope } }));
+    if (action === 'fresh-qr') provider.getSession.mockImplementation(async ({ session }: { session: string }) => ({ name: session, status: 'SCAN_QR_CODE', engine: { engine: 'WPP' }, config: { metadata: scope } }));
     const pending = action === 'logout' ? service.disconnect({ ...scope, connectionId: secondary.id }) : action === 'disable' ? service.setRedundancy({ ...scope, enabled: false }) : action === 'fresh-qr' ? service.startQr({ ...scope, connectionId: secondary.id }) : action === 'primary-logout' ? legacy.disconnectChannel(scope) : legacy.startQrSession(scope);
     await paused;
     const fenced = await prisma.channelConnection.findMany({ where: scope, orderBy: { id: 'asc' } });
