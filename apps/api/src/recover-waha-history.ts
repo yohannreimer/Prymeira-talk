@@ -3,8 +3,8 @@ import { mkdir, readFile, writeFile, rename, open, unlink } from 'node:fs/promis
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createWahaClient } from './modules/waha/waha.client.js';
-import { createWahaLidResolver, lidsIn } from './modules/waha/waha-lid-resolver.js';
-import { pairedConnections, wahaItems } from './modules/channels/provider-history.js';
+import { createWahaLidResolver } from './modules/waha/waha-lid-resolver.js';
+import { pairedConnections, wahaHistoryMappings, wahaItems } from './modules/channels/provider-history.js';
 import { persistProviderMessages } from './modules/channels/channel-history-canonical.js';
 import { normalizeWhatsappPhone, wahaEngineReady } from './modules/channels/channel-connections.js';
 import { newHistoryBackfill, stepHistoryBackfill, type HistoryBackfillCursor } from './modules/channels/waha-history-backfill.js';
@@ -65,12 +65,7 @@ try {
         read: q => client.getRecoveryMessages(q), save,
         persist: async messages => {
           await freshSource();
-          const mappings: Array<{ lid: string; pn: string }> = [];
-          for (const lid of new Set(messages.flatMap(m => lidsIn({ id: m.id, from: m.from, to: m.to, participant: m.participant }, 10)))) {
-            const pn = await lids.lookup(connection.sessionName, lid);
-            if (!pn) throw new Error('HISTORY_CHAT_IDENTITY_INCOMPLETE');
-            mappings.push({ lid, pn });
-          }
+          const mappings = await wahaHistoryMappings(db, connection, messages, lids);
           return persistProviderMessages({ prisma: db, channel: { id: channel.id, workspaceId: channel.workspaceId, providerKey: channel.providerKey },
             connection: { id: connection.id, provider: 'waha', lifecycleGeneration: generation, sessionName: connection.sessionName },
             mode: 'history', items: wahaItems(connection.sessionName, messages, mappings), batchId: job });

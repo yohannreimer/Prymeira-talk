@@ -4,7 +4,7 @@ vi.mock('./channel-history-canonical.js', () => ({
   persistProviderMessages: vi.fn(async ({ items }) => ({ inserted: items.length, held: 0, conversationId: null })),
   fillContactDetails: vi.fn()
 }));
-import { importConnectionHistory, recoverConnectionGap, recoverGapsSweep, wahaItems } from './provider-history.js';
+import { importConnectionHistory, recoverConnectionGap, recoverGapsSweep, wahaHistoryMappings, wahaItems } from './provider-history.js';
 import { createWahaClient } from '../waha/waha.client.js';
 import { persistProviderMessages } from './channel-history-canonical.js';
 const now = 1_800_000_000_000;
@@ -15,6 +15,20 @@ function database() {
 const chat = (i: number) => ({ id: `1555000${String(i).padStart(4, '0')}@c.us`, timestamp: now / 1000 });
 const message = (i: number) => ({ id: `false_${chat(0).id}_M${i}`, from: chat(0).id, fromMe: false, timestamp: (now - 60_000 - i * 1000) / 1000, body: `fixture-${i}` });
 describe('complete recovery windows', () => {
+  it('reuses only unambiguous evidence from the same session when its current lookup is empty', async () => {
+    const lid = '12345678@lid', pn = '15550001111@s.whatsapp.net';
+    const messages = [{ ...message(1), id: `false_${lid}_A`, from: lid }];
+    const groupBy = vi.fn().mockResolvedValueOnce([{ pn }]).mockResolvedValueOnce([{ pn }, { pn: '15550002222@s.whatsapp.net' }]).mockResolvedValueOnce([]);
+    const db = { canonicalAddressEvidence: { groupBy } } as unknown as PrismaClient;
+    const lookup = vi.fn().mockResolvedValue(null);
+    await expect(wahaHistoryMappings(db, connection, messages, { lookup })).resolves.toEqual([{ lid, pn }]);
+    expect(groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: {
+      workspaceId: 'w', channelId: 'ch', lid, source: 'waha.lid_lookup',
+      observation: { provider: 'waha', connectionId: 'c', sessionName: 'session', state: { in: ['resolved', 'certified'] } }
+    } }));
+    await expect(wahaHistoryMappings(db, connection, messages, { lookup })).rejects.toThrow('HISTORY_CHAT_IDENTITY_INCOMPLETE');
+    await expect(wahaHistoryMappings(db, connection, messages, { lookup })).rejects.toThrow('HISTORY_CHAT_IDENTITY_INCOMPLETE');
+  });
   it('carries native template main text only from GOWS history payloads', () => {
     const m = message(1), native = { ...m, _data: { Info: {}, Message: { templateMessage: { hydratedTemplate: {} } } } };
     expect(wahaItems('session', [native])[0]?.wahaTemplateSnapshot).toEqual({ nativeId: m.id, body: m.body });

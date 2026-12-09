@@ -80,6 +80,26 @@ export function wahaItems(session: string, messages: WahaMessage[], lidMappings:
   });
 }
 
+export async function wahaHistoryMappings(prisma: PrismaClient, connection: Pick<ChannelConnection, 'id' | 'workspaceId' | 'channelId' | 'sessionName'>,
+  messages: WahaMessage[], resolver?: Pick<WahaLidResolver, 'lookup'> | null): Promise<LidMapping[]> {
+  const lids = new Set(messages.flatMap(({ id, from, to, participant }) => lidsIn({ id, from, to, participant }, 10)));
+  const mappings: LidMapping[] = [];
+  for (const lid of lids) {
+    let pn = await resolver?.lookup(connection.sessionName, lid);
+    if (!pn) {
+      // A WAHA reconnect can lose LID lookups even though this session proved the pair before.
+      // The canonical store rechecks the evidence against the current address family before writing.
+      const known = await prisma.canonicalAddressEvidence.groupBy({ by: ['pn'], orderBy: { pn: 'asc' }, take: 2,
+        where: { workspaceId: connection.workspaceId, channelId: connection.channelId, lid, source: 'waha.lid_lookup',
+          observation: { provider: 'waha', connectionId: connection.id, sessionName: connection.sessionName, state: { in: ['resolved', 'certified'] } } } });
+      if (known.length === 1) pn = normalizeChatAddress(known[0]!.pn);
+    }
+    if (!pn?.endsWith('@s.whatsapp.net')) throw new Error('HISTORY_CHAT_IDENTITY_INCOMPLETE');
+    mappings.push({ lid, pn });
+  }
+  return mappings;
+}
+
 export function evolutionItems(instance: string, records: HistoryRecord[]): ProviderMessageItem[] {
   return records.map(item => ({ receiptId: item.key.id, fingerprint: historyDigest(item), timestampMs: item.messageTimestamp * 1000, originalType: item.messageType,
     normalize: context => normalizeEvolutionWebhook(context, { event: 'messages.upsert', instance, data: item }) }));
@@ -215,12 +235,7 @@ export async function recoverConnectionGap(prisma: PrismaClient, deps: ProviderH
     return recoverWahaWindow(prisma, connection, {
       read: query => deps.waha!.getRecoveryMessages!(query),
       persist: async messages => {
-        const mappings: LidMapping[] = [];
-        for (const lid of new Set(messages.flatMap(message => lidsIn({ id: message.id, from: message.from, to: message.to, participant: message.participant }, 10)))) {
-          const pn = await deps.wahaLids?.lookup(connection.sessionName, lid);
-          if (!pn) throw new Error('HISTORY_CHAT_IDENTITY_INCOMPLETE');
-          mappings.push({ lid, pn });
-        }
+        const mappings = await wahaHistoryMappings(prisma, connection, messages, deps.wahaLids);
         return persistProviderMessages({ prisma, channel, connection: { id: connection.id, provider: 'waha', lifecycleGeneration: connection.lifecycleGeneration, sessionName: connection.sessionName }, mode: 'recovered_live',
           items: wahaItems(connection.sessionName, messages, mappings), batchId: randomUUID(), after: deps.after });
       }
