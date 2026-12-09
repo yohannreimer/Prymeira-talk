@@ -36,9 +36,15 @@ describe.skipIf(!databaseUrl)('a real WAHA-only installation', () => {
           if (!record) return answer({}, 404);
           if (session[2] === 'me') return answer({ id: `${PHONE}@c.us` });
           if (session[2] === 'start') { record.status = 'SCAN_QR_CODE'; return answer(record); }
-          return answer({ ...record, engine: record.status === 'WORKING' ? { engine: 'WPP', state: 'CONNECTED' } : {} });
+          return answer({ ...record, engine: record.status === 'STOPPED' ? {} : {
+            engine: 'WPP', ...(record.status === 'WORKING' ? { state: 'CONNECTED' } : {})
+          } });
         }
-        if (/\/auth\/qr$/.test(url.pathname)) return answer({ value: 'synthetic-owned-session-qr' });
+        const pairing = /^\/api\/([^/]+)\/auth\/qr$/.exec(url.pathname);
+        if (pairing) {
+          const record = sessions.get(decodeURIComponent(pairing[1]!));
+          return record?.status === 'SCAN_QR_CODE' ? answer({ value: 'synthetic-owned-session-qr' }) : answer({}, 422);
+        }
         if (url.pathname === '/api/contacts/check-exists') return answer({ numberExists: true, chatId: `${url.searchParams.get('phone')}@c.us` });
         if (url.pathname === '/api/sendText') return answer({ id: `true_${body.chatId}_WAHA${++sent}`, timestamp: Date.now() });
         return answer({}, 404);
