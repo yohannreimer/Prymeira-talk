@@ -302,6 +302,8 @@ describe('physical channel lifecycle', () => {
   });
   it('rechecks ownership and stops retrying when WAHA links while generating a QR', async () => {
     const f = fixture();
+    const lastHealthyAt = new Date();
+    Object.assign(f.records[1], { status: 'connecting', verifiedPhoneNumber: '5547999990000', lastHealthyAt });
     const session = { name: 'talk-waha', engine: { engine: 'GOWS' }, config: { metadata: { workspaceId: 'ws', channelId: ch } } };
     f.client.getSession.mockResolvedValueOnce({ ...session, status: 'STARTING' }).mockResolvedValue({ ...session, status: 'WORKING' });
     const service = (await load()).createChannelConnectionsService(f.prisma, { waha: { enabled: true, client: f.client }, evolution: f.evolution });
@@ -314,6 +316,7 @@ describe('physical channel lifecycle', () => {
       expect(f.client.stopSession).not.toHaveBeenCalled();
       expect(f.client.startSession).not.toHaveBeenCalled();
       expect(f.records.find((r) => r.id === wahaId).lifecycleGeneration % 2).toBe(0);
+      expect(f.records[1]).toMatchObject({ verifiedPhoneNumber: '5547999990000', lastHealthyAt });
     } finally { vi.useRealTimers(); }
   });
   it('waits for a stuck STARTING session, restarts it once and fetches QR only when ready', async () => {

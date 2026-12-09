@@ -426,9 +426,8 @@ export function createChannelConnectionsService(prisma: ConnectionPrisma, option
       const { channel, connection } = await getConnection(input);
       if (connection.provider !== 'waha') throw new ConnectionServiceError('USE_EVOLUTION_QR', 'Use o QR Evolution para esta conexão.', 400);
       if (!channel.redundancyEnabled) throw new ConnectionServiceError('REDUNDANCY_DISABLED', 'Habilite a redundância antes de conectar WAHA.', 409);
-      const operation = await beginConnectionLifecycle(channel, connection, async (tx, current) => {
+      const operation = await beginConnectionLifecycle(channel, connection, async (_tx, current) => {
         if (!current.redundancyEnabled) throw new ConnectionServiceError('REDUNDANCY_DISABLED', 'Habilite a redundância antes de conectar WAHA.', 409);
-        await tx.channelConnection.update({ where: whereId(connection), data: { eligible: false } });
       });
       try {
         const client = await qualifiedClient();
@@ -441,11 +440,12 @@ export function createChannelConnectionsService(prisma: ConnectionPrisma, option
           session = await client.getSession({ session: connection.sessionName });
         }
         assertWahaCanPair(session, connection);
-        const revoked = await commitLifecycle(operation, async (tx) => {
-          await tx.channelConnection.update({ where: whereId(connection), data: { status: 'connecting', health: 'unknown', eligible: false, verifiedPhoneNumber: null, lastHealthyAt: null, lastError: null } });
+        const preparing = await commitLifecycle(operation, async (tx) => {
+          await tx.channelConnection.update({ where: whereId(connection), data: { status: 'connecting', health: 'unknown', eligible: false, lastError: null } });
         }, false);
-        if (!revoked) throw superseded();
+        if (!preparing) throw superseded();
         const target = { session: connection.sessionName };
+        let pairingRequested = false;
         let restarted = false;
         let started = false;
         let stillStarting = session.status === 'STARTING' && !wahaEngineReady(session);
@@ -470,6 +470,15 @@ export function createChannelConnectionsService(prisma: ConnectionPrisma, option
           }
           // The QR endpoint can hang while the engine is STARTING.
           if (session.status === 'SCAN_QR_CODE') {
+            // A restart can recover the same account. Clear previous proof only
+            // once the provider actually asks to establish a new pairing.
+            if (!pairingRequested) {
+              const cleared = await commitLifecycle(operation, async (tx) => {
+                await tx.channelConnection.update({ where: whereId(connection), data: { verifiedPhoneNumber: null, lastHealthyAt: null } });
+              }, false);
+              if (!cleared) throw superseded();
+              pairingRequested = true;
+            }
             const issuedAt = new Date();
             const qrCode = await client.getQr(target).catch((error: unknown) => {
               // It can rotate or be consumed between the status read and the QR read.
