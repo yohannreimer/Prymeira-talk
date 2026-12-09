@@ -313,12 +313,14 @@ export async function recoverGapsSweep(prisma: PrismaClient, deps: ProviderHisto
   return { recovered };
 }
 
-/** Complementary WAHA history: once per WAHA connection, after Evolution's first import has finished. */
+/** Import once per WAHA connection. Give Evolution priority while it can import for this channel. */
 export async function wahaHistorySweep(prisma: PrismaClient, deps: ProviderHistoryDeps, input: { workspaceIds?: readonly string[]; onError?: (error: unknown, connectionId: string) => void } = {}) {
   let imported = 0;
-  for (const connection of (await pairedConnections(prisma, input)).filter(c => c.provider === 'waha' && !c.historyImportedAt)) {
+  const connections = await pairedConnections(prisma, input);
+  const eligibleEvolution = new Set(connections.filter(c => c.provider === 'evolution').map(c => c.channelId));
+  for (const connection of connections.filter(c => c.provider === 'waha' && !c.historyImportedAt)) {
     const channel = await prisma.channel.findUnique({ where: { id: connection.channelId }, select: { historyImportStatus: true } });
-    if (channel?.historyImportStatus === 'pending' && deps.evolution) continue; // Evolution first when it is configured; WAHA-only must still progress.
+    if (channel?.historyImportStatus === 'pending' && deps.evolution && eligibleEvolution.has(connection.channelId)) continue;
     try {
       await importConnectionHistory(prisma, deps, connection);
       await prisma.channelConnection.updateMany({ where: { id: connection.id, historyImportedAt: null }, data: { historyImportedAt: new Date() } });

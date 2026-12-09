@@ -201,11 +201,13 @@ describe.skipIf(!databaseUrl)('provider history and gap recovery on PostgreSQL',
     expect((await db.conversation.findFirstOrThrow({ where: { workspaceId: f.workspaceId } })).unreadCount).toBe(0);
   });
 
-  it('imports a fresh WAHA-only channel despite pending Evolution history, then enables deferred gap recovery', async () => {
+  it.each(['unconfigured', 'offline'] as const)('imports a fresh WAHA-only channel while Evolution is %s, then enables gap recovery', async evolutionState => {
     const f = await fixture();
-    await db.channelConnection.delete({ where: { id: f.evolution.id } });
+    if (evolutionState === 'unconfigured') await db.channelConnection.delete({ where: { id: f.evolution.id } });
+    else await db.channelConnection.update({ where: { id: f.evolution.id }, data: { status: 'connecting', eligible: false } });
     await db.channel.update({ where: { id: f.channel.id }, data: { verifiedMessagingPhoneNumber: f.waha.verifiedPhoneNumber, historyImportStatus: 'pending' } });
-    const source = { ...deps({ waha: { [CUS]: [wa('WA-ONLY', 'synthetic fixture', NOW - 60_000)] } }), evolution: null };
+    const source = deps({ waha: { [CUS]: [wa('WA-ONLY', 'synthetic fixture', NOW - 60_000)] } });
+    if (evolutionState === 'unconfigured') source.evolution = null;
     expect(await recoverGapsSweep(db, source, { workspaceIds: [f.workspaceId], deferWahaUntilImported: true })).toEqual({ recovered: 0 });
     expect(await wahaHistorySweep(db, source, { workspaceIds: [f.workspaceId] })).toEqual({ imported: 1 });
     expect(await db.channelConnection.findUniqueOrThrow({ where: { id: f.waha.id } })).toMatchObject({ historyImportedAt: expect.any(Date) });
