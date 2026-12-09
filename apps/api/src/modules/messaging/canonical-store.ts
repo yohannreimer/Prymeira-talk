@@ -49,6 +49,20 @@ function wahaLiveMessageFact(payload: unknown) {
   const { mediaUrl, ...content } = record(fact.content);
   return { ...fact, media: descriptor, content };
 }
+
+function sameWahaHistoryFact(a: Record<string, unknown>, b: Record<string, unknown>) {
+  const ac = record(a.content), bc = record(b.content), al = record(ac.location), bl = record(bc.location);
+  if (!Object.keys(al).length || !Object.keys(bl).length) return equal(a, b);
+  const location = { ...bl };
+  // The JSONB/provider roundtrip can move a coordinate by one rounding unit.
+  // Compare coordinates only. The exact key, address proofs and other facts still have to match.
+  for (const key of ['latitude', 'longitude']) {
+    const x = al[key], y = bl[key];
+    if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)
+      && Math.abs(x - y) <= Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(y))) location[key] = x;
+  }
+  return equal(a, { ...b, content: { ...bc, location } });
+}
 /** One event per transaction. Every canonical writer acquires the workspace lock FIRST.
  * This deliberately serializes Contact creation across channels and late identity merges.
  * Call first inside a READ COMMITTED transaction; stronger snapshot isolation is rejected.
@@ -465,18 +479,7 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
         && sameHistoryTimestamp(anchorOrder.timestampMs, bOrder.timestampMs)) {
         b.order = { ...bOrder, timestampMs: aOrder.timestampMs };
       }
-      const ac = record(a.content), bc = record(b.content), al = record(ac.location), bl = record(bc.location);
-      if (!Object.keys(al).length || !Object.keys(bl).length) return equal(a, b);
-      const location = { ...bl };
-      // JSONB/provider floating-point roundtrips can differ by one rounding unit.
-      // Compare only coordinates, never rewrite their stored/raw presentation.
-      // Exact keys, body, address proofs, revisions and every other fact still match.
-      for (const key of ['latitude', 'longitude']) {
-        const x = al[key], y = bl[key];
-        if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)
-          && Math.abs(x - y) <= Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(y))) location[key] = x;
-      }
-      return equal(a, { ...b, content: { ...bc, location } });
+      return sameWahaHistoryFact(a, b);
     };
     const factWithoutMappings = (value: unknown) => { const { addressMappings: ignored, ...fact } = envelope(value); return fact; };
     const matchesTemplateSnapshot = (saved: Message | null, revision: unknown) => {
@@ -691,7 +694,7 @@ export function createCanonicalStore({ hash = sha }: { hash?: (value: string) =>
           connectionId: c.connectionId, sessionName: c.sessionName, kind: 'message', mode: 'live', state: 'resolved' },
           orderBy: { receivedAt: 'asc' }, take: 20, select: { id: true, payload: true } });
         const incoming = wahaLiveMessageFact(event);
-        preservedLiveObservationId = accepted.find(item => equal(wahaLiveMessageFact(item.payload), incoming))?.id;
+        preservedLiveObservationId = accepted.find(item => sameWahaHistoryFact(wahaLiveMessageFact(item.payload), incoming))?.id;
       }
       if (!preservedLiveObservationId && (localConflict || enrichment?.conflict)) {
         result.outcome = 'held'; result.reconciliationReasons.push('content_reconciliation_required');

@@ -319,6 +319,20 @@ describe.skipIf(!url)('canonical transactional store on PostgreSQL', () => {
     const changed = { ...history, attachment: { ...history.attachment, durationSeconds: 25 } };
     expect(await persist(changed, 'other-snapshot')).toMatchObject({ outcome: 'held', reconciliationReasons: ['content_reconciliation_required'] });
   });
+  it('matches the authenticated live location when history rounds a coordinate', async () => {
+    const c = await context(undefined, undefined, 'waha');
+    const live = { ...msg(c), providerEventId: 'waha-live-location' };
+    live.content.location = { latitude: 26.12345678901234, longitude: -48.12345678901234, name: null, address: null, isLive: false };
+    const first = await persist(live);
+    const history: MessageEvent = { ...live, context: { ...c, mode: 'recovered_live' }, providerEventId: null,
+      content: { ...live.content, location: { ...live.content.location, latitude: 26.123456789012344 } } };
+
+    expect(await persist(history, 'rounded-location')).toMatchObject({ outcome: 'duplicate', messageId: first.messageId, allowOperationalEffects: false });
+    const changed = { ...history, content: { ...history.content, location: { ...history.content.location!, latitude: 26.123456790012344 } } };
+    expect(await persist(changed, 'different-location')).toMatchObject({ outcome: 'held', reconciliationReasons: ['content_reconciliation_required'] });
+    const stored = await db.message.findUniqueOrThrow({ where: { id: first.messageId! } });
+    expect(stored.metadata).toMatchObject({ location: live.content.location });
+  });
   it('tolerates one floating-point roundtrip unit in WAHA history coordinates but holds real movement', async () => {
     const c = { ...await context(undefined, undefined, 'waha'), mode: 'history' as const };
     const event = msg(c);
